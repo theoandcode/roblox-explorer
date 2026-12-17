@@ -2,6 +2,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { randomUUID } = require('node:crypto');
 const { AUTH_PROXY_ENV, normalizeAuthProxy } = require('./auth-proxy');
+const { isAllowedAuthUrl } = require('./auth-navigation');
 const { getRuntimeDefault } = require('./runtime-config');
 const {
   app,
@@ -43,15 +44,6 @@ const PRIVATE_SERVER_MANAGEMENT_ENABLED = process.env.ROBLOX_NAVIGATOR_PRIVATE_S
 // Creation and renewal can spend Robux. They remain opt-in until a current
 // authenticated contract test has verified the exact request and price flow.
 const PRIVATE_SERVER_PURCHASES_ENABLED = process.env.ROBLOX_NAVIGATOR_PRIVATE_PURCHASES === '1';
-const AUTH_ORIGINS = new Set([
-  'www.roblox.com',
-  'auth.roblox.com',
-  'apis.roblox.com',
-  'games.roblox.com',
-  'users.roblox.com',
-  'accountinformation.roblox.com',
-  'create.roblox.com'
-]);
 
 protocol.registerSchemesAsPrivileged([{
   scheme: APP_SCHEME,
@@ -66,6 +58,8 @@ let clients;
 let authProxyApplied = false;
 let authProxyWatchTimer;
 let authProxyCookieListener;
+let authCompletion;
+let proxyReset;
 
 function safeError(error) {
   if (error instanceof ValidationError || error instanceof RobloxApiError) {
@@ -108,15 +102,6 @@ function registerHandler(channel, handler) {
   });
 }
 
-function isAllowedAuthUrl(rawUrl) {
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:' && AUTH_ORIGINS.has(parsed.hostname);
-  } catch {
-    return false;
-  }
-}
-
 function storedAuthProxy() {
   return store?.getAuthProxy?.();
 }
@@ -131,6 +116,7 @@ function authProxyRules(raw = configuredAuthProxy()) {
 }
 
 async function configureAuthSessionProxy(targetSession) {
+  if (proxyReset) await proxyReset;
   const proxyRules = authProxyRules();
   if (!proxyRules) {
     if (authProxyApplied) await disableAuthSessionProxy();
@@ -159,44 +145,65 @@ function completeAuth(status) {
 
 async function disableAuthSessionProxy() {
   stopAuthProxyWatch();
+  if (proxyReset) return proxyReset;
   if (!authProxyApplied || !authSession) return;
   if (typeof authSession.setProxy !== 'function') {
     authProxyApplied = false;
     return;
   }
-  try {
-    await authSession.setProxy({ mode: 'direct' });
-    authProxyApplied = false;
-    // Electron may retain pooled sockets after a proxy change. Close them so
-    // subsequent private-server requests cannot reuse the login proxy.
-    if (typeof authSession.closeAllConnections === 'function') await authSession.closeAllConnections();
-  } catch (error) {
-    console.warn('Could not restore direct auth-session networking:', error?.message || error);
-  }
+  proxyReset = (async () => {
+    try {
+      await authSession.setProxy({ mode: 'direct' });
+      authProxyApplied = false;
+      if (typeof authSession.closeAllConnections === 'function') await authSession.closeAllConnections();
+    } catch (error) {
+      console.warn('Could not restore direct auth-session networking:', error?.message || error);
+    }
+  })();
+  try { await proxyReset; } finally { proxyReset = undefined; }
 }
 
 function startAuthProxyWatch() {
   stopAuthProxyWatch();
   authProxyWatchTimer = setInterval(() => {
-    if (!authProxyApplied) return stopAuthProxyWatch();
-    void authStatus().then((status) => {
-      if (status.authenticated) completeAuth(status);
-      return undefined;
-    }).catch(() => undefined);
+    if (!authWindow || authWindow.isDestroyed()) return stopAuthProxyWatch();
+    void finishAuthIfReady();
   }, 1000);
+}
+
+function finishAuthIfReady() {
+  if (authCompletion || !authWindow || authWindow.isDestroyed()) return authCompletion;
+  const window = authWindow;
+  authCompletion = (async () => {
+    try {
+      const cookies = await authSession.cookies.get({ url: 'https://www.roblox.com', name: '.ROBLOSECURITY' });
+      if (!cookies.length) return;
+      const response = await authSession.fetch('https://users.roblox.com/v1/users/authenticated', {
+        credentials: 'include', signal: AbortSignal.timeout(10000)
+      });
+      if (!response.ok) return;
+      const user = await response.json();
+      if (!user?.id || window !== authWindow || window.isDestroyed()) return;
+      // Close the login window before changing the session's network route.
+      window.close();
+      await disableAuthSessionProxy();
+      completeAuth({ authenticated: true, mode: 'legacy-web-session', privatePurchasesEnabled: PRIVATE_SERVER_PURCHASES_ENABLED });
+    } catch {
+      // A challenge or its final request may still be in progress.
+    } finally {
+      authCompletion = undefined;
+    }
+  })();
+  return authCompletion;
 }
 
 function watchAuthCookie() {
   const cookies = authSession?.cookies;
   if (!cookies || typeof cookies.on !== 'function' || authProxyCookieListener) return;
-  authProxyCookieListener = (_event, cookie, _cause, _removed) => {
-    if (cookie?.name !== '.ROBLOSECURITY') return;
-    void authStatus().then((status) => {
-      // Completing the official login flow is the one case where the
-      // sign-in window should dismiss itself. Other focus changes never do.
-      completeAuth(status);
-      return undefined;
-    }).catch(() => undefined);
+  authProxyCookieListener = (_event, cookie, _cause, removed) => {
+    if (cookie?.name !== '.ROBLOSECURITY' || removed) return;
+    if (authWindow) void finishAuthIfReady();
+    else void authStatus().then(notifyAuthState).catch(() => undefined);
   };
   cookies.on('changed', authProxyCookieListener);
 }
@@ -226,11 +233,12 @@ function authProxyConfig() {
 
 function configureAuthWindowSecurity(window) {
   window.webContents.setWindowOpenHandler(({ url }) => {
-    // Do not allow auth content to open arbitrary external applications/windows.
-    // A future OAuth flow can explicitly add a verified callback destination.
-    void url;
-    return { action: 'deny' };
+    if (!isAllowedAuthUrl(url)) return { action: 'deny' };
+    return { action: 'allow', overrideBrowserWindowOptions: {
+      webPreferences: { session: authSession, nodeIntegration: false, contextIsolation: true, sandbox: true, webviewTag: false, devTools: false }
+    } };
   });
+  window.webContents.on('did-create-window', (child) => configureAuthWindowSecurity(child));
   window.webContents.on('will-navigate', (event, url) => {
     if (!isAllowedAuthUrl(url)) event.preventDefault();
   });
@@ -244,10 +252,7 @@ async function authStatus() {
   try {
     const cookies = await authSession.cookies.get({ url: 'https://www.roblox.com', name: '.ROBLOSECURITY' });
     const authenticated = cookies.length > 0;
-    // Make every auth-status check a direct-network boundary after login so
-    // an API call cannot race the cookie watcher and reuse the login proxy.
-    if (authenticated && authProxyApplied) await disableAuthSessionProxy();
-    return { authenticated, mode: 'legacy-web-session', privatePurchasesEnabled: PRIVATE_SERVER_PURCHASES_ENABLED };
+    return { authenticated: authenticated && !authWindow && !authCompletion && !proxyReset && !authProxyApplied, mode: 'legacy-web-session', privatePurchasesEnabled: PRIVATE_SERVER_PURCHASES_ENABLED };
   } catch {
     return { authenticated: false, mode: 'legacy-web-session', privatePurchasesEnabled: PRIVATE_SERVER_PURCHASES_ENABLED };
   }
@@ -261,7 +266,7 @@ async function createAuthWindow() {
   authSession = session.fromPartition(AUTH_PARTITION);
   watchAuthCookie();
   if ((await authStatus()).authenticated) await disableAuthSessionProxy();
-  else if (await configureAuthSessionProxy(authSession)) startAuthProxyWatch();
+  else await configureAuthSessionProxy(authSession);
   clients = createApiClients({ fetchImpl: net.fetch.bind(net), authFetch: authSession.fetch.bind(authSession), authSession });
   authWindow = new BrowserWindow({
     width: 560,
@@ -283,6 +288,7 @@ async function createAuthWindow() {
     }
   });
   configureAuthWindowSecurity(authWindow);
+  startAuthProxyWatch();
   authWindow.on('closed', () => {
     authWindow = undefined;
     void disableAuthSessionProxy();
